@@ -6,6 +6,14 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-11-02
+
+### Fixed
+
+- `core/runner.ts`: the timeout and the abort signal are now a *hard* bound. The runner used to resolve only on `close`, which requires every inherited descriptor to be closed, and it only sent SIGTERM once. A daemonized descendant that calls `setsid()` — ssh's `ControlPersist` master is the real case — survives the process-group SIGTERM and keeps a copy of the caller's stdout/stderr, so a 500 ms timeout could wait forever while the calling tool call never returned. The runner now escalates to SIGKILL after `terminationGraceMs` (default 500 ms) and reports the collected output even without `close`; `RunResult.stdioHeldOpen` tells the caller the report came from that drain deadline. The kill itself stays scheduled after the result settles, because a compiler or test binary that outlived the child still has to be stopped.
+- `core/runner.ts`: an already-aborted `AbortSignal` now stops the run instead of being ignored, a child that dies before reading stdin no longer crashes the process with an unhandled EPIPE, and stdio stream errors after the child exits are swallowed (`exitCode` carries the outcome).
+- `test/runner.test.ts`: three regression cases where a `setsid` descendant outlives the child and holds its stdio — a successful run, a timed-out run, and an aborted run. All three previously hung until the test watchdog fired.
+
 ## [0.1.4] - 2026-10-22
 
 ### Fixed
