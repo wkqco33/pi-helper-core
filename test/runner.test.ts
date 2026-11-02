@@ -1,8 +1,33 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isSpawnFailure, runCommand } from '../src/core/runner.ts';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { isSpawnFailure, runCommand, runLocalCommand } from '../src/core/runner.ts';
+import type { RunResult } from '../src/core/runner.ts';
 
 const NODE = process.execPath;
+
+/**
+ * Fails the test instead of hanging the suite when the runner never settles.
+ *
+ * The pending run is not leaked: the caller kills the descendant in `finally`,
+ * which closes stdio and lets the abandoned promise resolve.
+ */
+async function withWatchdog(promise: Promise<RunResult>, ms: number): Promise<RunResult> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`run did not settle within ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 test('a bounded command captures stdout, stderr, and its exit code', async () => {
   const result = await runCommand(
@@ -18,6 +43,7 @@ test('a bounded command captures stdout, stderr, and its exit code', async () =>
   assert.equal(result.stderr, 'err');
   assert.equal(result.timedOut, false);
   assert.equal(result.truncated, false);
+  assert.equal(result.stdioHeldOpen, undefined);
   assert.ok(result.durationMs >= 0);
 });
 
@@ -74,3 +100,121 @@ test('a missing executable surfaces as a spawn failure, not an exception', async
   assert.equal(isSpawnFailure({ ...result, timedOut: true }), false);
   assert.equal(isSpawnFailure({ ...result, cancelled: true }), false);
 });
+
+/**
+ * ssh's `ControlPersist` master is exactly this shape: it calls `setsid()`, so
+ * a process-group kill cannot reach it, and it keeps a copy of the caller's
+ * stdio. The runner used to wait for `close` (every descriptor closed), which
+ * that copy postpones indefinitely.
+ */
+function detachedHolderScript(pidFile: string): string {
+  return [
+    `setsid bash -c 'echo $$ > ${pidFile}; trap "" TERM; sleep 30' &`,
+    'echo foreground-done',
+  ].join('\n');
+}
+
+function killHolder(pidFile: string): void {
+  let pid: string;
+  try {
+    pid = readFileSync(pidFile, 'utf8').trim();
+  } catch {
+    return;
+  }
+  if (pid === '') return;
+  try {
+    process.kill(-Number(pid), 'SIGKILL');
+  } catch {
+    try {
+      process.kill(Number(pid), 'SIGKILL');
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
+const posixOnly = process.platform === 'win32' ? 'POSIX process groups are required' : false;
+
+test(
+  'a run settles when a detached descendant holds its stdio after the child exits',
+  { skip: posixOnly },
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pi-runner-detached-'));
+    const pidFile = join(dir, 'holder.pid');
+    try {
+      const result = await withWatchdog(
+        runLocalCommand('bash', ['-c', detachedHolderScript(pidFile)], {
+          cwd: dir,
+          timeoutMs: 60_000,
+        }),
+        5_000,
+      );
+      assert.equal(result.code, 0);
+      assert.equal(result.timedOut, false);
+      assert.equal(result.stdout.includes('foreground-done'), true);
+      // The report came from the drain deadline, not from stdio EOF.
+      assert.equal(result.stdioHeldOpen, true);
+    } finally {
+      killHolder(pidFile);
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'a timed-out run settles even when a detached descendant holds its stdio',
+  { skip: posixOnly },
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pi-runner-timeout-'));
+    const pidFile = join(dir, 'holder.pid');
+    try {
+      const started = Date.now();
+      // The foreground shell ignores SIGTERM too, so only the escalation to
+      // SIGKILL and the hard settle can end this run.
+      const script = [
+        `setsid bash -c 'echo $$ > ${pidFile}; trap "" TERM; sleep 30' &`,
+        `trap '' TERM;`,
+        'while :; do sleep 1; done',
+      ].join('\n');
+      const result = await withWatchdog(
+        runLocalCommand('bash', ['-c', script], { cwd: dir, timeoutMs: 300 }),
+        8_000,
+      );
+      assert.equal(result.timedOut, true);
+      assert.equal(result.stdioHeldOpen, true);
+      assert.ok(Date.now() - started < 8_000);
+    } finally {
+      killHolder(pidFile);
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'an aborted run settles even when a detached descendant holds its stdio',
+  { skip: posixOnly },
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pi-runner-abort-'));
+    const pidFile = join(dir, 'holder.pid');
+    try {
+      const controller = new AbortController();
+      const started = Date.now();
+      const promise = runLocalCommand(
+        'bash',
+        [
+          '-c',
+          `setsid bash -c 'echo $$ > ${pidFile}; sleep 30' & trap '' TERM; while :; do sleep 1; done`,
+        ],
+        { cwd: dir, timeoutMs: 60_000, signal: controller.signal },
+      );
+      setTimeout(() => controller.abort(), 200);
+      const result = await withWatchdog(promise, 8_000);
+      assert.equal(result.cancelled, true);
+      assert.equal(result.timedOut, false);
+      assert.ok(Date.now() - started < 8_000);
+    } finally {
+      killHolder(pidFile);
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);

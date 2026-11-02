@@ -17,7 +17,7 @@ pi 언어 헬퍼 확장(`pi-ros-helper`, `pi-python-helper`, `pi-rust-helper`, �
 | 모듈 | 내용 |
 |---|---|
 | `core/result.ts` | 응답 envelope, `ok`/`attention` 계약, 생태계 중립 `ToolchainInfo` |
-| `core/runner.ts` | 타임아웃·`AbortSignal`·출력 상한이 걸린 단일 서브프로세스 진입점 |
+| `core/runner.ts` | 타임아웃·`AbortSignal`·출력 상한이 걸린 단일 서브프로세스 진입점. 기한이 지나면 SIGTERM → SIGKILL 후, 남은 프로세스가 stdio를 쥐고 있어도 결과를 반환한다 |
 | `core/safety.ts` | 명령 위험도 분류(universal 규칙 + 어댑터 규칙 주입) |
 | `core/transport.ts` | 명령 실행 위치 seam(로컬/원격) + 경로 매핑 fail-closed |
 | `validation/evidence.ts` | 완료 증거 게이트 |
@@ -28,6 +28,10 @@ pi 언어 헬퍼 확장(`pi-ros-helper`, `pi-python-helper`, `pi-rust-helper`, �
 | `adapter.ts` | `EcosystemAdapter` 계약 |
 
 **들어 있지 않은 것**: 도구 등록(`registerTool` 호출 금지), 특정 생태계의 명령·매니페스트·출력 형식. `test/purity.test.ts`가 코어 소스에 생태계 이름이 들어오는 것을 막습니다.
+
+### 실행 상한은 hard deadline이다
+
+`runLocalCommand`는 자식이 `exit`한 뒤 `STDIO_DRAIN_MS`(200ms)를 넘겨도 stdio가 닫히지 않으면 결과를 반환하고, 타임아웃·abort 시에는 `terminationGraceMs`(기본 500ms) 뒤 SIGKILL까지 보낸다. `close`만 기다리면 `setsid()`로 프로세스 그룹을 벗어난 손자 프로세스(ssh `ControlPersist` 마스터 등)가 stderr 사본을 쥐고 있는 동안 도구 호출이 영원히 pending이 된다 — pi의 도구 루프는 `tool.execute()`를 abort와 race하지 않으므로 ESC로도 풀리지 않는다. 강제 종료로 결과를 낸 경우 `RunResult.stdioHeldOpen`이 `true`다.
 
 ## 사용법
 
