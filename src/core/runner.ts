@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { getTransport } from './transport.ts';
 
 export interface RunOptions {
@@ -27,6 +28,8 @@ export interface RunResult {
   cancelled: boolean;
   truncated: boolean;
   durationMs: number;
+  /** OS error code if the executable could not be started. */
+  spawnErrorCode?: string;
   /**
    * True when the run ended on a deadline while something still held the stdio
    * pipes (an ssh `ControlPersist` master, for example). Output may be
@@ -48,11 +51,45 @@ const DEFAULT_TERMINATION_GRACE_MS = 500;
  */
 const STDIO_DRAIN_MS = 200;
 
-function appendLimited(current: string, chunk: string, maxBytes: number): [string, boolean] {
-  const next = current + chunk;
-  if (Buffer.byteLength(next, 'utf8') <= maxBytes) return [next, false];
-  return [Buffer.from(next, 'utf8').subarray(0, maxBytes).toString('utf8'), true];
+function captureOutput(maxBytes: number) {
+  const chunks: Buffer[] = [];
+  let length = 0;
+  let truncated = false;
+  return {
+    append(chunk: Buffer): void {
+      const available = maxBytes - length;
+      if (chunk.length > available) truncated = true;
+      if (available === 0) return;
+      const retained =
+        chunk.length <= available ? chunk : Buffer.from(chunk.subarray(0, available));
+      chunks.push(retained);
+      length += retained.length;
+    },
+    finish(): { text: string; truncated: boolean } {
+      const decoder = new StringDecoder('utf8');
+      const bytes = Buffer.concat(chunks, length);
+      const text = truncated ? decoder.write(bytes) : decoder.end(bytes);
+      // Replacement characters from malformed input can expand its byte count.
+      if (Buffer.byteLength(text) > maxBytes) {
+        return {
+          text: new StringDecoder('utf8').write(Buffer.from(text).subarray(0, maxBytes)),
+          truncated: true,
+        };
+      }
+      return { text, truncated };
+    },
+  };
 }
+
+const cancelledBeforeSpawn = (): RunResult => ({
+  code: null,
+  stdout: '',
+  stderr: '',
+  timedOut: false,
+  cancelled: true,
+  truncated: false,
+  durationMs: 0,
+});
 
 type Child = ReturnType<typeof spawn>;
 
@@ -112,6 +149,7 @@ export async function runCommand(
   args: string[],
   options: RunOptions,
 ): Promise<RunResult> {
+  if (options.signal?.aborted) return cancelledBeforeSpawn();
   const transport = getTransport();
   if (transport) {
     // `mapCwd` may throw; that rejects the call rather than running the command
@@ -137,8 +175,12 @@ export async function runLocalCommand(
   args: string[],
   options: RunOptions,
 ): Promise<RunResult> {
+  if (options.signal?.aborted) return cancelledBeforeSpawn();
   const maxBytes = options.maxBytes ?? 100 * 1024;
-  const startedAt = Date.now();
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new RangeError('maxBytes must be a non-negative safe integer');
+  }
+  const startedAt = performance.now();
   const child = spawn(executable, args, {
     cwd: options.cwd,
     env: { ...process.env, ...options.env },
@@ -146,12 +188,11 @@ export async function runLocalCommand(
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
-  let stdout = '';
-  let stderr = '';
-  let truncated = false;
+  const stdout = captureOutput(maxBytes);
+  const stderr = captureOutput(maxBytes);
   let timedOut = false;
   let cancelled = false;
-  let spawnError: Error | undefined;
+  let spawnErrorCode: string | undefined;
   let exitCode: number | null = null;
   let settled = false;
   let escalation: NodeJS.Timeout | undefined;
@@ -185,14 +226,17 @@ export async function runLocalCommand(
     child.stdin.destroy();
     child.stdout?.destroy();
     child.stderr?.destroy();
+    const out = stdout.finish();
+    const err = stderr.finish();
     resolve({
       code,
-      stdout,
-      stderr,
+      stdout: out.text,
+      stderr: err.text,
       timedOut,
       cancelled,
-      truncated,
-      durationMs: Date.now() - startedAt,
+      truncated: out.truncated || err.truncated,
+      durationMs: Math.round(performance.now() - startedAt),
+      ...(spawnErrorCode === undefined ? {} : { spawnErrorCode }),
       ...(stdioHeldOpen ? { stdioHeldOpen: true } : {}),
     });
   };
@@ -226,8 +270,7 @@ export async function runLocalCommand(
   if (options.stdin !== undefined) child.stdin.write(options.stdin);
   child.stdin.end();
 
-  if (options.signal?.aborted === true) onAbort();
-  else options.signal?.addEventListener('abort', onAbort, { once: true });
+  options.signal?.addEventListener('abort', onAbort, { once: true });
 
   if (options.timeoutMs) {
     later(() => {
@@ -237,9 +280,9 @@ export async function runLocalCommand(
   }
 
   child.once('error', (error) => {
-    // A missing executable arrives here rather than as a rejection, so the
-    // message is folded into stderr where a failure diagnosis already looks.
-    spawnError = error;
+    const errno = (error as NodeJS.ErrnoException).code;
+    spawnErrorCode = errno ?? 'UNKNOWN';
+    stderr.append(Buffer.from(error.message));
     later(() => settle(null), STDIO_DRAIN_MS);
   });
   child.once('exit', (code) => {
@@ -256,35 +299,13 @@ export async function runLocalCommand(
   // the process, so these are swallowed; the exit code carries the outcome.
   child.stdout.on('error', () => undefined);
   child.stderr.on('error', () => undefined);
-  child.stdout.on('data', (chunk: Buffer) => {
-    const [next, wasTruncated] = appendLimited(stdout, chunk.toString(), maxBytes);
-    stdout = next;
-    truncated ||= wasTruncated;
-  });
-  child.stderr.on('data', (chunk: Buffer) => {
-    const [next, wasTruncated] = appendLimited(stderr, chunk.toString(), maxBytes);
-    stderr = next;
-    truncated ||= wasTruncated;
-  });
+  child.stdout.on('data', (chunk: Buffer) => stdout.append(chunk));
+  child.stderr.on('data', (chunk: Buffer) => stderr.append(chunk));
 
-  const finished = await result;
-  if (spawnError) {
-    finished.stderr = `${finished.stderr}${finished.stderr ? '\n' : ''}${spawnError.message}`;
-  }
-  return finished;
+  return result;
 }
 
-/** A command failed to start at all, which is an environment problem.
- *
- * Node reports a spawn error through `error` and then closes the child with a
- * negative code, so the exit code alone cannot identify this case; the message
- * is the reliable signal.
- */
+/** A command failed to start, as indicated by the runner or transport. */
 export function isSpawnFailure(result: RunResult): boolean {
-  return (
-    !result.timedOut &&
-    !result.cancelled &&
-    result.code !== 0 &&
-    /ENOENT|EACCES|not found|Failed to spawn|command not found/i.test(result.stderr)
-  );
+  return !result.timedOut && !result.cancelled && result.spawnErrorCode !== undefined;
 }

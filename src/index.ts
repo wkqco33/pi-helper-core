@@ -38,6 +38,8 @@ export {
   type RunResult,
 } from './core/runner.ts';
 
+export { collectGitChanges, type GitChanges } from './core/git.ts';
+
 export {
   getTransport,
   mapPathPrefix,

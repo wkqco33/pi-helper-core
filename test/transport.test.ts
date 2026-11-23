@@ -63,6 +63,21 @@ test('a registered transport receives the command instead of spawning it locally
   }
 });
 
+test('a cancelled call does not resolve a remote cwd or dispatch a command', async (t) => {
+  const { transport, seen } = fakeTransport({
+    mapCwd: () => assert.fail('a cancelled call should not resolve the remote working directory'),
+  });
+  setTransport(transport);
+  t.after(() => setTransport(null));
+  const result = await runCommand(NODE, [], {
+    cwd: '/local/ws',
+    signal: AbortSignal.abort(),
+  });
+  assert.equal(result.cancelled, true);
+  assert.equal(result.code, null);
+  assert.deepEqual(seen, []);
+});
+
 test('a cwd the transport cannot map rejects and never runs the command', async () => {
   const { transport, seen } = fakeTransport({
     mapCwd: () => {

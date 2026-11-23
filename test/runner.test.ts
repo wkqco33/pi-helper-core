@@ -66,6 +66,43 @@ test('output beyond the cap is truncated and flagged', async () => {
   assert.ok(result.stdout.length <= 128);
 });
 
+test('output decoding preserves a UTF-8 character assembled across writes', async () => {
+  const result = await runCommand(
+    NODE,
+    [
+      '-e',
+      'const text = Buffer.from("한"); process.stdout.write(text.subarray(0, 1)); setTimeout(() => process.stdout.write(text.subarray(1)), 60)',
+    ],
+    { cwd: process.cwd(), timeoutMs: 20_000 },
+  );
+  assert.equal(result.stdout, '한');
+  assert.equal(result.truncated, false);
+});
+
+test('output clips on a complete UTF-8 boundary and applies the cap to each stream', async () => {
+  const result = await runCommand(
+    NODE,
+    ['-e', 'process.stdout.write("x한"); process.stderr.write("y한")'],
+    { cwd: process.cwd(), timeoutMs: 20_000, maxBytes: 3 },
+  );
+  assert.equal(result.stdout, 'x');
+  assert.equal(result.stderr, 'y');
+  assert.equal(result.truncated, true);
+});
+
+test('a command that ran and reported a missing file is not a spawn failure', async () => {
+  const result = await runCommand(
+    NODE,
+    ['-e', 'console.error("fixture not found"); process.exit(1)'],
+    {
+      cwd: process.cwd(),
+      timeoutMs: 20_000,
+    },
+  );
+  assert.equal(result.code, 1);
+  assert.equal(isSpawnFailure(result), false);
+});
+
 test('a command that exceeds its timeout is terminated and flagged', async () => {
   const result = await runCommand(NODE, ['-e', 'setTimeout(() => {}, 30_000)'], {
     cwd: process.cwd(),
