@@ -40,6 +40,8 @@ export {
 
 export { collectGitChanges, type GitChanges } from './core/git.ts';
 
+export { messageOf, readPackageVersion, readTextIfExists, toolText } from './tool/util.ts';
+
 export {
   getTransport,
   mapPathPrefix,

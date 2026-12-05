@@ -6,6 +6,12 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-05
+
+### Added
+
+- 도구 공용 유틸 `toolText`, `messageOf`, `readTextIfExists`, `readPackageVersion`을 추가해 각 helper에 복사돼 있던 구현을 대체합니다.
+
 ## [0.1.6] - 2026-11-23
 
 ### Added
