@@ -8,9 +8,9 @@
  */
 
 /**
- * Bumped when the envelope's shape changes. A consumer that pins a helper and
- * this library independently can compare it and refuse a document it does not
- * understand, the same way a scanner protocol version works.
+ * Bumped when the envelope's shape changes. The current value is emitted as
+ * `metadata.schemaVersion` so a consumer receiving JSON can compare it without
+ * importing this package and refuse a document it does not understand.
  */
 export const CORE_SCHEMA_VERSION = 1;
 
@@ -74,6 +74,8 @@ export interface ToolchainInfo {
 }
 
 export interface ToolMetadata {
+  /** Envelope schema version (`CORE_SCHEMA_VERSION`). */
+  schemaVersion: number;
   toolVersion: string;
   cwd: string;
   durationMs: number;
@@ -163,6 +165,7 @@ export function createResultFactory(toolVersion: string): ResultFactory {
       ...rest,
       attention: attention ?? (!rest.ok || isActionable(rest)),
       metadata: {
+        schemaVersion: CORE_SCHEMA_VERSION,
         toolVersion,
         cwd,
         durationMs: Date.now() - startedAt,

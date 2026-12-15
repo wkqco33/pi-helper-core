@@ -5,6 +5,10 @@ import { getTransport } from './transport.ts';
 export interface RunOptions {
   cwd: string;
   env?: NodeJS.ProcessEnv;
+  /**
+   * Hard deadline for the run. Must be a positive finite number; when omitted
+   * the runner still enforces `DEFAULT_TIMEOUT_MS` so no call can hang forever.
+   */
   timeoutMs?: number;
   signal?: AbortSignal;
   /** Cap applied to stdout and stderr independently. */
@@ -27,6 +31,10 @@ export interface RunResult {
   timedOut: boolean;
   cancelled: boolean;
   truncated: boolean;
+  /** True when stdout alone hit `maxBytes`. */
+  stdoutTruncated?: boolean;
+  /** True when stderr alone hit `maxBytes`. */
+  stderrTruncated?: boolean;
   durationMs: number;
   /** OS error code if the executable could not be started. */
   spawnErrorCode?: string;
@@ -39,6 +47,16 @@ export interface RunResult {
 }
 
 const DEFAULT_TERMINATION_GRACE_MS = 500;
+export const DEFAULT_TIMEOUT_MS = 120_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function resolveTimeoutMs(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_TIMEOUT_MS;
+  if (!Number.isFinite(value) || value <= 0 || value > MAX_TIMEOUT_MS) {
+    throw new RangeError('timeoutMs must be a positive finite number no greater than 2147483647');
+  }
+  return value;
+}
 
 /**
  * How long stdio may stay open after the child itself is gone.
@@ -88,6 +106,8 @@ const cancelledBeforeSpawn = (): RunResult => ({
   timedOut: false,
   cancelled: true,
   truncated: false,
+  stdoutTruncated: false,
+  stderrTruncated: false,
   durationMs: 0,
 });
 
@@ -150,13 +170,20 @@ export async function runCommand(
   options: RunOptions,
 ): Promise<RunResult> {
   if (options.signal?.aborted) return cancelledBeforeSpawn();
+  const timeoutMs = resolveTimeoutMs(options.timeoutMs);
   const transport = getTransport();
   if (transport) {
     // `mapCwd` may throw; that rejects the call rather than running the command
     // in a directory the transport cannot represent.
-    return transport.exec({ ...options, executable, args, cwd: transport.mapCwd(options.cwd) });
+    return transport.exec({
+      ...options,
+      timeoutMs,
+      executable,
+      args,
+      cwd: transport.mapCwd(options.cwd),
+    });
   }
-  return runLocalCommand(executable, args, options);
+  return runLocalCommand(executable, args, { ...options, timeoutMs });
 }
 
 /**
@@ -180,6 +207,7 @@ export async function runLocalCommand(
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
     throw new RangeError('maxBytes must be a non-negative safe integer');
   }
+  const timeoutMs = resolveTimeoutMs(options.timeoutMs);
   const startedAt = performance.now();
   const child = spawn(executable, args, {
     cwd: options.cwd,
@@ -235,6 +263,8 @@ export async function runLocalCommand(
       timedOut,
       cancelled,
       truncated: out.truncated || err.truncated,
+      stdoutTruncated: out.truncated,
+      stderrTruncated: err.truncated,
       durationMs: Math.round(performance.now() - startedAt),
       ...(spawnErrorCode === undefined ? {} : { spawnErrorCode }),
       ...(stdioHeldOpen ? { stdioHeldOpen: true } : {}),
@@ -272,12 +302,10 @@ export async function runLocalCommand(
 
   options.signal?.addEventListener('abort', onAbort, { once: true });
 
-  if (options.timeoutMs) {
-    later(() => {
-      timedOut = true;
-      stop();
-    }, options.timeoutMs);
-  }
+  later(() => {
+    timedOut = true;
+    stop();
+  }, timeoutMs);
 
   child.once('error', (error) => {
     const errno = (error as NodeJS.ErrnoException).code;

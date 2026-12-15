@@ -59,39 +59,56 @@ async function mtimeMs(path: string): Promise<number | undefined> {
   }
 }
 
-async function newestSource(
-  root: string,
-  spec: StalenessSpec,
-): Promise<{ path: string; mtimeMs: number } | undefined> {
+interface SourceScan {
+  newest?: { path: string; mtimeMs: number };
+  incompleteReasons: string[];
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function newestSource(root: string, spec: StalenessSpec): Promise<SourceScan> {
   let newest: { path: string; mtimeMs: number } | undefined;
   let visited = 0;
   const maxFiles = spec.maxWalkedFiles ?? DEFAULT_MAX_WALKED_FILES;
   const ignored = new Set([...UNIVERSAL_IGNORED_DIRECTORIES, ...spec.ignoredDirectories]);
+  const incompleteReasons: string[] = [];
   const stack = [root];
   while (stack.length > 0) {
     const directory = stack.pop() as string;
     let entries;
     try {
       entries = await readdir(directory, { withFileTypes: true });
-    } catch {
-      // A single unreadable directory must not abort the whole scan.
+    } catch (error) {
+      // One unreadable directory must not abort the whole scan, but it means
+      // the result is partial and the caller has to know that.
+      incompleteReasons.push(`Could not read directory ${directory}: ${errorMessage(error)}`);
       continue;
     }
     for (const entry of entries) {
-      if (visited > maxFiles) return newest;
       const path = join(directory, entry.name);
       if (entry.isDirectory()) {
         if (ignored.has(entry.name)) continue;
         stack.push(path);
       } else if (entry.isFile() && spec.sourceExtensions.some((ext) => entry.name.endsWith(ext))) {
+        if (visited >= maxFiles) {
+          incompleteReasons.push(
+            `Source scan stopped after ${maxFiles} files; newer sources may have been skipped.`,
+          );
+          return { newest, incompleteReasons };
+        }
         visited += 1;
-        const modified = await mtimeMs(path);
-        if (modified === undefined) continue;
-        if (!newest || modified > newest.mtimeMs) newest = { path, mtimeMs: modified };
+        try {
+          const modified = (await stat(path)).mtimeMs;
+          if (!newest || modified > newest.mtimeMs) newest = { path, mtimeMs: modified };
+        } catch (error) {
+          incompleteReasons.push(`Could not read source ${path}: ${errorMessage(error)}`);
+        }
       }
     }
   }
-  return newest;
+  return { newest, incompleteReasons };
 }
 
 /**
@@ -110,21 +127,25 @@ export async function detectStaleArtifacts(
   spec: StalenessSpec,
 ): Promise<StalenessReport> {
   const artifacts: StaleArtifact[] = [];
-  let newest: { path: string; mtimeMs: number } | undefined;
+  let scan: SourceScan;
   try {
-    newest = await newestSource(root, spec);
+    scan = await newestSource(root, spec);
   } catch (error) {
     return {
       stale: false,
       artifacts,
-      incompleteReason: `Source scan failed: ${error instanceof Error ? error.message : String(error)}`,
+      incompleteReason: `Source scan failed: ${errorMessage(error)}`,
     };
   }
+  const incompleteReason =
+    scan.incompleteReasons.length > 0 ? scan.incompleteReasons.join('; ') : undefined;
+  const newest = scan.newest;
   if (!newest) {
     return {
       stale: false,
       artifacts,
-      incompleteReason: `No source file (${spec.sourceExtensions.join(', ')}) was found.`,
+      incompleteReason:
+        incompleteReason ?? `No source file (${spec.sourceExtensions.join(', ')}) was found.`,
     };
   }
 
@@ -143,5 +164,9 @@ export async function detectStaleArtifacts(
     }
   }
 
-  return { stale: artifacts.length > 0, artifacts };
+  return {
+    stale: artifacts.length > 0,
+    artifacts,
+    ...(incompleteReason === undefined ? {} : { incompleteReason }),
+  };
 }

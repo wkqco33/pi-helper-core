@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { detectStaleArtifacts, type StalenessSpec } from '../src/build/staleness.ts';
@@ -93,3 +93,46 @@ test('an unjudgeable check says why instead of claiming freshness', async () => 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('hitting maxWalkedFiles marks the scan incomplete instead of clean', async () => {
+  const root = await project();
+  try {
+    await writeFile(join(root, 'a.src'), 'one\n');
+    await writeFile(join(root, 'b.src'), 'two\n');
+    await writeFile(join(root, 'report.dat'), 'data\n');
+    const report = await detectStaleArtifacts(root, { ...spec, maxWalkedFiles: 1 });
+    assert.equal(report.stale, false);
+    assert.match(report.incompleteReason ?? '', /stopped after 1 files/);
+
+    // Exactly the cap is a complete scan; the old check was off by one.
+    const complete = await detectStaleArtifacts(root, { ...spec, maxWalkedFiles: 2 });
+    assert.equal(complete.incompleteReason, undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test(
+  'an unreadable directory marks the report incomplete',
+  {
+    skip:
+      process.platform === 'win32' ||
+      (typeof process.getuid === 'function' && process.getuid() === 0),
+  },
+  async () => {
+    const root = await project();
+    const locked = join(root, 'locked');
+    try {
+      await mkdir(locked);
+      await writeFile(join(root, 'main.src'), 'one\n');
+      await writeFile(join(root, 'report.dat'), 'data\n');
+      await chmod(locked, 0o000);
+      const report = await detectStaleArtifacts(root, spec);
+      assert.equal(report.stale, false);
+      assert.match(report.incompleteReason ?? '', /Could not read directory/);
+    } finally {
+      await chmod(locked, 0o700).catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);

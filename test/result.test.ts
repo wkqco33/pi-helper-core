@@ -26,6 +26,8 @@ function base<T>(overrides: Partial<ResultInput<T>> = {}): ResultInput<T> {
 
 test('the envelope carries a schema version so a consumer can refuse a change', () => {
   assert.equal(CORE_SCHEMA_VERSION, 1);
+  const value = result('/tmp', Date.now(), base());
+  assert.equal(value.metadata.schemaVersion, CORE_SCHEMA_VERSION);
 });
 
 test('attention is derived so a diagnostic is never silently ignored', () => {
@@ -62,6 +64,7 @@ test('metadata is assembled by the factory, not by the tool', () => {
   const started = Date.now() - 5;
   const value = result('/work', started, base({ projectRoot: '/work', truncated: true }));
   assert.equal(value.metadata.toolVersion, '9.9.9');
+  assert.equal(value.metadata.schemaVersion, CORE_SCHEMA_VERSION);
   assert.equal(value.metadata.cwd, '/work');
   assert.equal(value.metadata.truncated, true);
   assert.equal(value.metadata.projectRoot, '/work');

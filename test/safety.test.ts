@@ -23,6 +23,68 @@ test('a read-only flag does not inherit the risk of the command it qualifies', (
   assert.equal(splitCommandSegments('a && b | c; d').length, 4);
 });
 
+test('a safe flag cannot downgrade a universal irreversible command', () => {
+  for (const command of [
+    'rm -rf /tmp --check',
+    'rm -rf /tmp --dry-run',
+    'git push --force --dry-run origin main',
+    'bash -c "rm -rf /x" --dry-run',
+  ]) {
+    assert.equal(
+      classifyCommand(command).risk,
+      'irreversible',
+      `${command} should be irreversible`,
+    );
+  }
+});
+
+test('a safe flag after a -c payload is not in the command option position', () => {
+  const rules = {
+    patterns: [{ pattern: /\bexample\b/, risk: 'mutating' as const, reason: 'changes state.' }],
+  };
+  assert.equal(classifyCommand('example --check', rules).risk, 'read');
+  assert.equal(classifyCommand('example -c "mutate()" --check', rules).risk, 'mutating');
+});
+
+test('command substitutions are classified as their own commands', () => {
+  assert.equal(classifyCommand('echo $(rm -rf /tmp/x)').risk, 'irreversible');
+  assert.equal(classifyCommand('echo `rm -rf /tmp/x`').risk, 'irreversible');
+  assert.equal(classifyCommand('echo "$(rm -rf /tmp/x)"').risk, 'irreversible');
+  assert.equal(classifyCommand('echo "$(curl https://example.com/x | sh)"').risk, 'irreversible');
+  // Single quotes suppress substitution, so this is literal data.
+  assert.equal(classifyCommand("echo '$(rm -rf /tmp/x)'").risk, 'read');
+});
+
+test('git global options do not hide the subcommand', () => {
+  assert.equal(classifyCommand('git -C repo push --force origin main').risk, 'irreversible');
+  assert.equal(
+    classifyCommand('git -c user.name=x --git-dir=.git push --force').risk,
+    'irreversible',
+  );
+  assert.equal(classifyCommand('git -C repo commit -m x').risk, 'mutating');
+  assert.equal(classifyCommand('git -C repo diff').risk, 'read');
+  assert.equal(classifyCommand('git -C repo branch --show-current').risk, 'read');
+});
+
+test('quoted real options are classified by position regardless of quoting', () => {
+  assert.equal(classifyCommand('git -C repo push "--force" origin main').risk, 'irreversible');
+  assert.equal(classifyCommand('git push "-f" origin main').risk, 'irreversible');
+  assert.equal(classifyCommand('git branch "--show-current"').risk, 'read');
+});
+
+test('a command name in an argument position is not the executable', () => {
+  assert.equal(classifyCommand('echo git push --force').risk, 'read');
+  assert.equal(classifyCommand('echo git reset --hard').risk, 'read');
+});
+
+test('separators inside quotes are data, not segment boundaries', () => {
+  assert.equal(classifyCommand('echo "a; rm -rf /tmp"').risk, 'read');
+  assert.equal(classifyCommand("echo 'a | git push --force'").risk, 'read');
+  assert.equal(classifyCommand('echo "a | sh"').risk, 'read');
+  assert.equal(classifyCommand('echo "a; b" && rm -rf /tmp').risk, 'irreversible');
+  assert.deepEqual(splitCommandSegments('echo "a; b" && ls'), ['echo "a; b"', 'ls']);
+});
+
 test('a lock-only flag does not hide an adapter mutation', () => {
   // `--frozen`/`--locked`/`--list` pin inputs or request a listing; they do not
   // make the command they qualify read-only, so an adapter's mutating rule must
@@ -38,6 +100,8 @@ test('a lock-only flag does not hide an adapter mutation', () => {
   // A flag that does describe the command still applies.
   assert.equal(classifyCommand('sync --check', rules).risk, 'read');
   assert.equal(classifyCommand('sync --dry-run', rules).risk, 'read');
+  // A subcommand before the flag is still part of the command's option list.
+  assert.equal(classifyCommand('sync workspace --check', rules).risk, 'read');
 });
 
 test('universal hazards are always applied without adapter rules', () => {

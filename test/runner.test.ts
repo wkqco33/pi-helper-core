@@ -4,7 +4,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isSpawnFailure, runCommand, runLocalCommand } from '../src/core/runner.ts';
+import {
+  isSpawnFailure,
+  runCommand,
+  runLocalCommand,
+  DEFAULT_TIMEOUT_MS,
+} from '../src/core/runner.ts';
 import type { RunResult } from '../src/core/runner.ts';
 
 const NODE = process.execPath;
@@ -63,7 +68,50 @@ test('output beyond the cap is truncated and flagged', async () => {
     maxBytes: 128,
   });
   assert.equal(result.truncated, true);
+  assert.equal(result.stdoutTruncated, true);
+  assert.equal(result.stderrTruncated, false);
   assert.ok(result.stdout.length <= 128);
+});
+
+test('stdin input is delivered to the child', async () => {
+  const result = await runCommand(
+    NODE,
+    [
+      '-e',
+      'let data = ""; process.stdin.on("data", (chunk) => { data += chunk; }); process.stdin.on("end", () => process.stdout.write(data));',
+    ],
+    { cwd: process.cwd(), timeoutMs: 20_000, stdin: 'hello from stdin' },
+  );
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout, 'hello from stdin');
+});
+
+test('env entries overlay the process environment instead of replacing it', async () => {
+  const result = await runCommand(
+    NODE,
+    [
+      '-e',
+      'process.stdout.write(`${process.env.PI_RUNNER_TEST}:${process.env.PATH ? "path" : "nopath"}`)',
+    ],
+    { cwd: process.cwd(), timeoutMs: 20_000, env: { PI_RUNNER_TEST: '1' } },
+  );
+  assert.equal(result.stdout, '1:path');
+});
+
+test('maxBytes and timeoutMs reject invalid values', async () => {
+  for (const maxBytes of [-1, 1.5, Number.NaN]) {
+    await assert.rejects(
+      runCommand(NODE, ['-e', 'process.exit(0)'], { cwd: process.cwd(), maxBytes }),
+      RangeError,
+    );
+  }
+  for (const timeoutMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    await assert.rejects(
+      runCommand(NODE, ['-e', 'process.exit(0)'], { cwd: process.cwd(), timeoutMs }),
+      RangeError,
+    );
+  }
+  assert.equal(DEFAULT_TIMEOUT_MS, 120_000);
 });
 
 test('output decoding preserves a UTF-8 character assembled across writes', async () => {
@@ -88,6 +136,8 @@ test('output clips on a complete UTF-8 boundary and applies the cap to each stre
   assert.equal(result.stdout, 'x');
   assert.equal(result.stderr, 'y');
   assert.equal(result.truncated, true);
+  assert.equal(result.stdoutTruncated, true);
+  assert.equal(result.stderrTruncated, true);
 });
 
 test('a command that ran and reported a missing file is not a spawn failure', async () => {

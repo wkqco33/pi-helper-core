@@ -6,6 +6,24 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
+### Added
+
+- 응답 envelope의 `metadata.schemaVersion`에 `CORE_SCHEMA_VERSION`을 노출해 JSON만 받는 소비자도 계약 버전을 비교할 수 있습니다.
+- `RunResult.stdoutTruncated`/`stderrTruncated`로 어느 스트림이 `maxBytes` 상한에 걸렸는지 구분합니다.
+
+### Changed
+
+- 명령 위험도 분류가 셸 인용·`$(...)`/백틱 명령 치환·git 전역 옵션을 이해하도록 셸 토크나이저 기반으로 바뀌었습니다. `--check`/`--dry-run` 같은 safe override는 명령의 옵션 위치에서만 적용되며 범용 irreversible 규칙(`rm -rf`, force push 등)을 낮추지 못합니다.
+- `runCommand`/`runLocalCommand`는 `timeoutMs`가 0·음수·`NaN`·무한대면 `RangeError`로 거부하고, 생략하면 `DEFAULT_TIMEOUT_MS`(120초)를 적용합니다.
+- 산출물 staleness 검사가 `maxWalkedFiles` 상한이나 읽을 수 없는 디렉터리를 만나면 부분 결과임을 `incompleteReason`으로 알립니다(`maxWalkedFiles` 경계의 off-by-one 수정 포함).
+- README의 상태·버전·테스트 개수 하드코딩을 제거하고 현재 `package.json` 기준으로 정리했습니다.
+
+### Fixed
+
+- 명령 위험도 분류가 실행 파일·서브커맨드·옵션을 토큰 위치로 판정하도록 보완했습니다. 따옴표로 감싼 실제 옵션(`git -C repo push "--force" origin main`)은 irreversible로 분류되고, 인자 위치의 명령 이름(`echo git push --force`)은 실행 명령으로 오인하지 않습니다.
+
 ## [0.1.7] - 2026-12-05
 
 ### Added
